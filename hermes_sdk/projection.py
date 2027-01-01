@@ -194,7 +194,7 @@ def _tick(obj: object) -> dict[str, object]:
     result = _select(
         obj,
         "reclaimed promoted reconciled_orphans reaped_terminal_workers "
-        "skipped_unassigned auto_assigned_default skipped_nonspawnable "
+        "skipped_unassigned auto_assigned_default skipped_nonspawnable skipped_no_project "
         "skipped_per_profile_capped crashed auto_blocked timed_out stale "
         "respawn_guarded rate_limited skipped_locked memory_pressure",
     )

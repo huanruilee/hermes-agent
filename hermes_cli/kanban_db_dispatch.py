@@ -80,6 +80,10 @@ class DispatchResult:
     """Unassigned task ids that had ``kanban.default_assignee`` applied this
     tick before spawning, so telemetry/CLI/dashboard can show the dispatcher
     acting on the fallback rule rather than explicit assignments."""
+    skipped_no_project: list[str] = field(default_factory=list)
+    """Ready task ids refused because ``project_id IS NULL``: a project-less card
+    bypasses per-project WIP caps and admission gates, so it may not enter
+    ``running`` when ``kanban.require_project_for_dispatch`` is on."""
     skipped_nonspawnable: list[str] = field(default_factory=list)
     """Ready task ids whose assignee names a control-plane lane (e.g. a Claude
     Code terminal like ``orion-cc``), not a Hermes profile. Expected steady-state
@@ -1877,6 +1881,7 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    require_project: bool = False,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -1903,6 +1908,21 @@ def _dispatch_lane_task(
                 if (last is None or last["kind"] != "skipped_nonspawnable"
                         or last["payload"] != _kb._json_or_null({"assignee": assignee})):
                     _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+        return False
+    # Project gate: a card with ``project_id IS NULL`` is invisible to every
+    # per-project WIP cap and admission gate, so it may not take a global slot.
+    # Refused (never claimed) with a one-shot per-task event naming the fix.
+    if require_project and not (row["project_id"] or "").strip():
+        result.skipped_no_project.append(task_id)
+        if not dry_run:
+            payload = {"project_id": None, "reason": "project_id is NULL"}
+            with _kb.write_txn(conn):
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                if (last is None or last["kind"] != "skipped_no_project"
+                        or last["payload"] != _kb._json_or_null(payload)):
+                    _kb._append_event(conn, task_id, "skipped_no_project", payload)
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2082,7 +2102,7 @@ def _tick_spawn_budget(
 def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     """Unclaimed rows of one lane in dispatch order."""
     return conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, project_id FROM tasks "
         f"WHERE status = '{status}' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -2095,6 +2115,7 @@ def _any_spawnable_review(
     board: Optional[str] = None,
     per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
+    require_project: bool = False,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
 
@@ -2115,6 +2136,10 @@ def _any_spawnable_review(
         if profile_exists is not None and not profile_exists(assignee):
             continue
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
+            continue
+        if require_project and not (row["project_id"] or "").strip():
+            # A project-less review card would be refused by the lane gate, so it
+            # must not hold the reserved review slot either.
             continue
         if check_respawn_guard(conn, row["id"], lane="review", board=board) is None:
             return True
@@ -2199,15 +2224,18 @@ def _dispatch_once_locked(
     # backlog. When spawnable review work exists and there is any budget, hold
     # one slot back.
     ready_budget = spawn_budget
+    require_project = _kb.require_project_for_dispatch()
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows, board=board,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        require_project=require_project,
     ):
         ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        require_project=require_project,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0

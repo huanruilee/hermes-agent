@@ -77,6 +77,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             ],
             "skipped_unassigned": res.skipped_unassigned,
             "skipped_nonspawnable": res.skipped_nonspawnable,
+            "skipped_no_project": res.skipped_no_project,
             "skipped_per_profile_capped": [
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
@@ -121,6 +122,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
             f"{', '.join(res.skipped_nonspawnable)}"
+        )
+    if res.skipped_no_project:
+        print(
+            "Skipped (no project_id — assign one with `hermes kanban create --project` "
+            f"or backfill): {', '.join(res.skipped_no_project)}"
         )
     for tid, reason in res.respawn_guarded:
         print(f"Guarded ({reason}): {tid}")

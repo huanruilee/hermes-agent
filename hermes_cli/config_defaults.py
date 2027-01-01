@@ -1853,6 +1853,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # claim_expires NULL with a dead worker) that TTL/crash/stale recovery can't see. False
         # keeps orphans frozen for manual forensics.
         "reconcile_orphans": True,
+        # Parentless new cards that name no project: the project id (or slug) to file them
+        # under, or "reject" to refuse the create (fail closed). None = legacy: the card is
+        # created with project_id NULL and the dispatcher's require_project_for_dispatch gate
+        # parks it instead of letting it bypass every per-project WIP cap.
+        "orphan_project": None,
+        # Opt-in: refuse to claim a ready/review card whose project_id IS NULL and record a
+        # skipped_no_project event. A project-less card is invisible to per-project WIP caps
+        # and admission gates, so on a board that uses projects it must not consume a global
+        # slot. Off by default: boards that do not use projects create project-less cards.
+        "require_project_for_dispatch": False,
         # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.

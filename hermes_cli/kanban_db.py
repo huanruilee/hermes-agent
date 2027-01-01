@@ -239,7 +239,7 @@ _TICK_ACTIVITY_FIELDS = (
     "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
     "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
-    "skipped_nonspawnable",
+    "skipped_nonspawnable", "skipped_no_project",
 )
 
 
@@ -1074,6 +1074,96 @@ def _resolve_project_link(
     return project_obj.id, project_obj, project_repo, workspace_kind
 
 
+def _inherited_project_from_parents(
+    conn: sqlite3.Connection, parents: Iterable[str], *, max_depth: int = 5,
+) -> Optional[str]:
+    """Nearest ``project_id`` found up the parent chain, or ``None``.
+
+    Breadth-first over ``task_links``: a child card whose own ``project_id`` was
+    not given must inherit its parent's project instead of landing NULL — a
+    project-less card drops out of dashboard grouping, per-project WIP caps and
+    the dispatcher's project gate (auto-decomposed fan-outs did exactly that).
+    """
+    frontier = [str(p) for p in parents if p]
+    seen: set[str] = set()
+    for _ in range(max_depth):
+        frontier = [p for p in frontier if p not in seen]
+        if not frontier:
+            return None
+        seen.update(frontier)
+        rows = conn.execute(
+            f"SELECT id, project_id FROM tasks WHERE id IN ({','.join('?' * len(frontier))})",
+            frontier,
+        ).fetchall()
+        for row in rows:
+            inherited = (row["project_id"] or "").strip()
+            if inherited:
+                return inherited
+        next_frontier: list[str] = []
+        for row in rows:
+            for link in conn.execute(
+                "SELECT parent_id FROM task_links WHERE child_id = ?", (row["id"],),
+            ).fetchall():
+                if link["parent_id"]:
+                    next_frontier.append(str(link["parent_id"]))
+        frontier = next_frontier
+    return None
+
+
+def _orphan_project_for_new_task(conn: sqlite3.Connection) -> Optional[str]:
+    """``kanban.orphan_project`` policy for a new card with no project source.
+
+    ``None``/unset: legacy behaviour (row lands with ``project_id NULL``; the
+    dispatcher's ``require_project_for_dispatch`` gate then parks it).
+    A project id or slug: the card is filed under that project.
+    ``"reject"``: fail closed — the create raises (unresolvable values raise too).
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        section = (load_config_readonly() or {}).get("kanban") or {}
+    except Exception:
+        return None
+    value = section.get("orphan_project") if isinstance(section, dict) else None
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"kanban.orphan_project must be a project id/slug or 'reject', got {value!r}"
+        )
+    value = value.strip()
+    if not value:
+        return None
+    if value.lower() == "reject":
+        raise ValueError(
+            "kanban.orphan_project='reject': refusing to create a project-less card "
+            "(no parent to inherit a project from and no project_id given)"
+        )
+    from hermes_cli import projects_db as _pdb
+    project = lookup_project(_pdb, value, None)
+    if project is None:
+        raise ValueError(f"kanban.orphan_project={value!r} does not resolve to a project")
+    return project.id
+
+
+def require_project_for_dispatch() -> bool:
+    """Dispatcher gate: refuse cards whose ``project_id IS NULL``.
+
+    A project-less card bypasses per-project WIP caps and admission gates, so on
+    a board that uses projects it must not enter ``running``. Opt-in via
+    ``kanban.require_project_for_dispatch: true`` — boards that do not use
+    projects create project-less cards and keep the legacy behaviour.
+    Config unreadable -> off (the legacy path), never a surprise freeze.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        section = (load_config_readonly() or {}).get("kanban") or {}
+    except Exception:
+        return False
+    if not isinstance(section, dict):
+        return False
+    return bool(section.get("require_project_for_dispatch", False))
+
+
 def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str]]:
     """Strip/dedupe a skills list. Commas are refused (a comma-joined string must
     not land in one argv slot); toolset names are rejected all at once because
@@ -1144,6 +1234,9 @@ def create_task(
     ``workspace_kind=None`` (omitted) inherits a project-scoped board's project,
     resolved in the agent that owns it when the board recorded one;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
+    ``project_id`` omitted with ``parents``: inherited from the nearest ancestor
+    that carries one (``kanban.orphan_project`` governs parentless cards —
+    see ``_orphan_project_for_new_task``).
     """
     from hermes_cli.kanban_db_graph import initial_task_state, inherit_creator_origin
     from hermes_cli.kanban_pr_acceptance import validate_contract
@@ -1160,9 +1253,30 @@ def create_task(
     # (deterministic worktree + branch) without each surface repeating it.
     # An explicit ``scratch`` (or ``project_id=""``) is a request for no project:
     # it must not be upgraded to a worktree in the board's repo (#106342).
+    parents = tuple(p for p in parents if p)
+    explicit_scratch = workspace_kind == "scratch"
     board_project_id, project_owner = board_project_link(_board_meta_for, board)
-    if project_id is None and workspace_kind != "scratch":
-        project_id = board_project_id
+    project_id_source: Optional[str] = "explicit" if project_id is not None else None
+    if project_id is None:
+        # A child card must never land project-less while its parent carries a
+        # project: ``tasks.project_id`` drives dashboard grouping, per-project
+        # WIP caps and the dispatcher's project gate, so a NULL child silently
+        # bypasses all three (auto-decomposed fan-outs did exactly that).
+        # Inheritance is about the project link only — an explicitly requested
+        # ``scratch`` workspace stays scratch (never upgraded to a worktree).
+        inherited_project_id = _inherited_project_from_parents(conn, parents)
+        if inherited_project_id:
+            project_id, project_id_source = inherited_project_id, "inherited"
+        elif workspace_kind != "scratch" and board_project_id:
+            project_id, project_id_source = board_project_id, "board"
+        else:
+            # Parentless (or project-less ancestry) and no explicit project:
+            # ``kanban.orphan_project`` decides — a project id/slug to file the
+            # card under, ``"reject"`` to fail closed, or unset (legacy NULL,
+            # which the dispatcher's require_project_for_dispatch gate parks).
+            orphan_project_id = _orphan_project_for_new_task(conn)
+            if orphan_project_id:
+                project_id, project_id_source = orphan_project_id, "orphan_default"
     if workspace_kind is None:
         workspace_kind = "scratch"
     if workspace_kind not in VALID_WORKSPACE_KINDS:
@@ -1178,7 +1292,10 @@ def create_task(
     project_id, project_obj, project_repo, workspace_kind = _resolve_project_link(
         conn, project_id, project_source_task_id, workspace_kind, workspace_path,
         owner=project_owner if project_id and project_id == board_project_id else None)
-    parents = tuple(p for p in parents if p)
+    if explicit_scratch and project_id_source == "inherited":
+        # An inherited project link must not turn an explicit ``scratch`` card
+        # into a worktree in the parent project's repo.
+        workspace_kind, project_repo = "scratch", None
     skills_list = _normalize_task_skills(skills)
 
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
@@ -1255,6 +1372,7 @@ def create_task(
                         "workspace_path": workspace_path,
                         "branch_name": branch_name,
                         "project_id": project_id,
+                        "project_id_source": project_id_source,
                         "skills": list(skills_list) if skills_list else None,
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
