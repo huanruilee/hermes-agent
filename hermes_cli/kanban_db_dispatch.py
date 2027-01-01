@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 
 from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
+from hermes_cli import kanban_dispatch_preflight as _kpf
 
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes (shared with kanban_db_respawn_guard)
 
@@ -105,6 +106,17 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    transient: list[str] = field(default_factory=list)
+    """Task ids whose worker died on a transient gateway/channel condition
+    (``503 gateway_draining``, a reset channel, a silent owner): requeued WITHOUT
+    counting a failure; the respawn guard spaces the retry."""
+    preflight_env_error: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` refused BEFORE spawning on a broken environment
+    precondition (worktree anchor outside any git repo). No retry budget spent."""
+    preflight_already_merged: list[str] = field(default_factory=list)
+    """Task ids whose branch is already in ``main``: closed as verification."""
+    preflight_attempts_exhausted: list[str] = field(default_factory=list)
+    """Task ids that spent ``CARD_ATTEMPT_LIMIT`` task-class attempts (3/3)."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -133,6 +145,9 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts[reason] = counts.get(reason, 0) + 1
         if res.rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
+        for name in ("transient", "preflight_env_error", "preflight_already_merged", "preflight_attempts_exhausted"):
+            if getattr(res, name):
+                counts[name] = counts.get(name, 0) + len(getattr(res, name))
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
@@ -1010,14 +1025,17 @@ class _DeadWorker:
     protocol_violation: bool = False
     rate_limited: bool = False
     terminal_provider: bool = False
+    transient: bool = False
+    """A gateway/channel condition (``503 gateway_draining``) killed this worker."""
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
-        return "rate_limited" if self.rate_limited else "crashed"
+        # doesn't show a phantom crash for a quota wall; a transient gateway death
+        # is ``transient`` for the same reason.
+        return "rate_limited" if self.rate_limited else ("transient" if self.transient else "crashed")
 
 
 def _classify_dead_worker(
@@ -1039,6 +1057,10 @@ def _classify_dead_worker(
             dead.event_payload["worker_output"] = worker_output
     elif task_id and dead.rate_limited:
         _record_rate_limit_reset(conn, task_id, dead, board=board)
+    # Transient re-classification happens AFTER the worker's own words are folded
+    # in: a gateway drain appears in the output, not in the exit code (rc=1).
+    if task_id:
+        _kpf.mark_transient_dead_worker(dead, pid)
     return dead
 
 
@@ -1119,6 +1141,7 @@ class _CrashSweep:
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    transient: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
@@ -1187,7 +1210,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or dead.protocol_violation or dead.transient:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
                 # for the board UI and the retry worker (``check_respawn_guard``
                 # judges a rate-limited run by its outcome, not this text); a
@@ -1199,6 +1222,11 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.transient:
+                # Transient gateway/channel death: requeued, NOT counted as a
+                # card failure (no ``_record_task_failure``), retried after a
+                # backoff by ``check_respawn_guard``.
+                sweep.transient.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
@@ -1303,6 +1331,7 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     # requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    detect_crashed_workers._last_transient = sweep.transient  # ty: ignore[missing-attribute]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -1414,6 +1443,8 @@ def _record_task_failure(
                     conn, task_id, outcome=outcome, status=outcome, error=error, metadata=detail,
                 )
                 _kb._append_event(conn, task_id, outcome, {"error": error, **detail}, run_id=run_id)
+            if not infrastructure:
+                _kpf.record_attempt_comment(conn, task_id, _kpf.card_attempts(conn, task_id))
             return False
 
         # Spawn path (release_claim) is still running and also clears claim
@@ -1454,6 +1485,8 @@ def _record_task_failure(
         if event_payload_extra:
             payload.update(event_payload_extra)
         _kb._append_event(conn, task_id, "gave_up", payload, run_id=run_id)
+        if not infrastructure:
+            _kpf.record_attempt_comment(conn, task_id, _kpf.card_attempts(conn, task_id))
         return True
 
 
@@ -1950,6 +1983,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            infrastructure=_kpf.is_infrastructure_error(f"workspace: {exc}"),
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -1957,6 +1991,13 @@ def _dispatch_lane_task(
     if claimed.workspace_kind == "worktree":
         _kbw.set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
     _kbw._maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
+    # Pre-spawn preflight (env precondition, already-merged branch, attempts 3/3):
+    # handled inside the preflight module so this module's size and CC stay put.
+    if _kpf.handle_preflight(
+        conn, claimed, str(workspace), result=result,
+        failure_limit=failure_limit, record_failure=_record_task_failure,
+    ):
+        return False
     if lane == "review":
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
@@ -1981,7 +2022,9 @@ def _dispatch_lane_task(
 
         # The host refused the spawn (no restart-safe scope) or the config backend could not serve
         # the profile: nothing about the card ran, so it must not spend its retry budget (#114720).
-        infrastructure = isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable))
+        # A transient gateway/channel wording is the same class: the host was rolling, the card
+        # never got a fair run.
+        infrastructure = isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable)) or _kpf.is_infrastructure_error(str(exc))
         if infrastructure:
             _kb._log.warning("kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s", claimed.id, exc)
         if _record_task_failure(
@@ -2014,6 +2057,7 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.transient.extend(getattr(detect_crashed_workers, "_last_transient", []))
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
@@ -2243,106 +2287,6 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= minimum else default
-
-
-def _module_hermes_argv() -> list[str]:
-    """Interpreter-bound Hermes CLI invocation (``hermes_cli.main`` is the
-    console-script target — there is no top-level ``hermes`` package)."""
-    return [sys.executable, "-m", "hermes_cli.main"]
-
-
-def _absolute_hermes_path(path: str) -> str:
-    """Return an absolute filesystem path for a resolved Hermes shim."""
-    expanded = os.path.expanduser(path)
-    return expanded if os.path.isabs(expanded) else os.path.abspath(expanded)
-
-
-def _looks_like_path(value: str) -> bool:
-    """Return true when a command override is an explicit path, not a name."""
-    expanded = os.path.expanduser(value)
-    return (
-        expanded.startswith("~")
-        or os.path.isabs(expanded)
-        or bool(os.path.dirname(expanded))
-        or "\\" in expanded
-        or bool(re.match(r"^[A-Za-z]:", expanded))
-    )
-
-
-def _is_windows_batch_shim(path: str) -> bool:
-    """Return true for Windows shell/batch shims that should not be argv[0]."""
-    return path.lower().endswith((".cmd", ".bat"))
-
-
-def _path_search_names(command: str) -> list[str]:
-    """Return executable names to try for an unqualified command."""
-    if not _kb._IS_WINDOWS or os.path.splitext(command)[1]:
-        return [command]
-    raw = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
-    return [command + ext for ext in raw.split(";") if ext]
-
-
-def _safe_which_no_cwd(command: str) -> Optional[str]:
-    """Resolve a bare command from PATH without implicit current-dir search.
-
-    On Windows ``shutil.which`` may search the current directory before PATH
-    for bare names — unsafe for a dispatcher. Only explicit PATH entries are
-    considered; empty / ``.`` entries are skipped.
-    """
-    for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
-        if not raw_dir or raw_dir == ".":
-            continue
-        directory = os.path.expanduser(raw_dir)
-        for name in _path_search_names(command):
-            candidate = os.path.join(directory, name)
-            if os.path.isfile(candidate) and (_kb._IS_WINDOWS or os.access(candidate, os.X_OK)):
-                return candidate
-    return None
-
-
-def _hermes_path_argv(path: str) -> list[str]:
-    """argv for a resolved Hermes executable path. Windows batch shims
-    (``.cmd``/``.bat``) are unsafe as argv[0] because the argument vector
-    includes task-derived values; prefer the module form."""
-    if _kb._IS_WINDOWS and _is_windows_batch_shim(path):
-        return _module_hermes_argv()
-    return [_absolute_hermes_path(path)]
-
-
-def _resolve_hermes_argv() -> list[str]:
-    """Resolve the ``hermes`` invocation as argv for ``Popen``: ``$HERMES_BIN``
-    (path-like -> absolute; bare names keep PATH semantics, never a
-    same-directory file), then the running interpreter's ``sys.executable -m
-    hermes_cli.main`` (exactly this install; also covers shim-less cron,
-    systemd ``User=``, launchd), then ``which("hermes")`` (Windows: safe PATH
-    search, batch shims fall back to the module form) only when ``hermes_cli``
-    is not importable. The module argv must win over PATH: a PATH-first lookup
-    lets an attacker-planted ``hermes`` shadow the running install (#111569).
-    Mirrors ``gateway.run._resolve_hermes_bin``; local because ``hermes_cli``
-    sits below ``gateway`` in the dependency order.
-    """
-    import importlib.util
-    import shutil
-
-    env_bin = os.environ.get("HERMES_BIN", "").strip()
-    if env_bin:
-        if _looks_like_path(env_bin):
-            return _hermes_path_argv(env_bin)
-        resolved_env_bin = _safe_which_no_cwd(env_bin)
-        if resolved_env_bin:
-            return _hermes_path_argv(resolved_env_bin)
-        return _module_hermes_argv()
-
-    try:
-        if importlib.util.find_spec("hermes_cli") is not None:
-            return _module_hermes_argv()
-    except Exception:
-        pass
-
-    hermes_bin = _safe_which_no_cwd("hermes") if _kb._IS_WINDOWS else shutil.which("hermes")
-    if hermes_bin:
-        return _hermes_path_argv(hermes_bin)
-    return _module_hermes_argv()
 
 
 def _worker_terminal_timeout_env(

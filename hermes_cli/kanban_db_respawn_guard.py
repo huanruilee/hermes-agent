@@ -488,6 +488,21 @@ def rate_limit_hold(
     return "rate_limit_cooldown" if (now - ended_at) < hold else None
 
 
+def transient_streak(conn: sqlite3.Connection, task_id: str, *, limit: int = 12) -> int:
+    """Consecutive transient runs at the newest closed run, for the backoff."""
+    rows = conn.execute(
+        "SELECT outcome FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC, id DESC LIMIT ?",
+        (task_id, max(1, int(limit))),
+    ).fetchall()
+    streak = 0
+    for row in rows:
+        if (row["outcome"] if isinstance(row, sqlite3.Row) else row[1]) != "transient":
+            break
+        streak += 1
+    return streak
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection, task_id: str, *, lane: str = "ready",
     board: Optional[str] = None,
@@ -547,6 +562,15 @@ def check_respawn_guard(
         # Hold elapsed returns None here (not a fall-through): the stamped quota text would
         # otherwise re-trap the task in ``blocker_auth``.
         return rate_limit_hold(conn, task_id, latest_run, now, rl_cooldown, board=board)
+    # 1b. Transient gateway/channel death: same shape as a rate-limit requeue
+    #     (never counted), but the backoff belongs to the gateway roll, not to a
+    #     quota window, so it is shorter and doubles per consecutive transient.
+    if latest_run is not None and latest_run["outcome"] == "transient":
+        from hermes_cli.kanban_dispatch_preflight import transient_backoff_seconds
+        ended_at_t = _kb._to_epoch(latest_run["ended_at"])
+        streak = transient_streak(conn, task_id) or 1
+        hold = transient_backoff_seconds(streak)
+        return "transient_cooldown" if ended_at_t is not None and (now - ended_at_t) < hold else None
 
     # 2. Quota / auth blocker: retrying immediately will not help.  The text
     #    judged is normally the LATEST ended run's own ``error`` (fallbacks in
