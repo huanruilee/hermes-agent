@@ -212,6 +212,76 @@ def merge_session_affinity_headers(
     return kwargs
 
 
+COMPACTION_EPOCH_MAX = 10 ** 9
+_GX10_ROUTE_BODY_KEY = "gx10_route"
+
+
+def compaction_epoch(compressor: Any) -> int:
+    """The conversation's committed-compaction count, clamped to the router's accepted range.
+
+    ``ContextCompressor.compression_count`` is the durable per-session counter: it increments only
+    when a compaction's session commit succeeds and is restored from the session row on resume, so
+    it survives across turns and restarts. Any other engine (or a missing compressor) reads 0.
+    """
+    try:
+        raw = int(getattr(compressor, "compression_count", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(raw, COMPACTION_EPOCH_MAX))
+
+
+def custom_provider_compaction_epoch_body(base_url: Optional[str], epoch: int) -> dict[str, Any]:
+    """``{"gx10_route": {"compaction_epoch": n}}`` when the route's provider entry opts in, else ``{}``.
+
+    Opt-in only (``providers.<name>.session_affinity_compaction_epoch: true``): the router drops
+    ``gx10_route`` before forwarding upstream, and no other relay gets an unknown body key.
+    """
+    try:
+        from hermes_cli.config import get_custom_provider_session_affinity_compaction_epoch
+
+        opted_in = get_custom_provider_session_affinity_compaction_epoch(str(base_url or ""))
+    except Exception:  # health: allow BLE001 -- a config read must never fail a request build
+        return {}
+    if not opted_in:
+        return {}
+    return {_GX10_ROUTE_BODY_KEY: {"compaction_epoch": epoch}}
+
+
+def merge_compaction_epoch_body(kwargs: dict[str, Any], base_url: Optional[str], epoch: int) -> dict[str, Any]:
+    """Deep-merge the compaction epoch into ``kwargs["extra_body"]["gx10_route"]`` (in place).
+
+    Other ``gx10_route`` keys already on the request (a provider entry's ``task_class``, e.g. the
+    final-review lane's ``final_review``) and every other ``extra_body`` key are preserved.
+    """
+    payload = custom_provider_compaction_epoch_body(base_url, epoch)
+    if not payload:
+        return kwargs
+    existing = kwargs.get("extra_body")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    route = merged.get(_GX10_ROUTE_BODY_KEY)
+    route = dict(route) if isinstance(route, dict) else {}
+    route.update(payload[_GX10_ROUTE_BODY_KEY])
+    merged[_GX10_ROUTE_BODY_KEY] = route
+    kwargs["extra_body"] = merged
+    return kwargs
+
+
+def merge_session_affinity_request(
+    kwargs: dict[str, Any],
+    provider: Optional[str],
+    base_url: Optional[str],
+    session_id: Optional[str] = None,
+    compressor: Any = None,
+) -> dict[str, Any]:
+    """One request build's affinity extras: the header(s) plus the opt-in compaction epoch body.
+
+    The epoch rides the body only for a provider entry that opts in, so a router can drop a pin
+    whose cached prefix compaction rewrote; every other target is untouched.
+    """
+    kwargs = merge_session_affinity_headers(kwargs, provider, base_url, session_id)
+    return merge_compaction_epoch_body(kwargs, base_url, compaction_epoch(compressor))
+
+
 def layer_caller_headers(kwargs: dict, extra_headers: Optional[dict]) -> None:
     """Lay a caller's ``extra_headers`` over the ones ``_build_call_kwargs`` added. The caller wins per
     header name (any casing), but the session-affinity headers the build added stay: CommandCode refuses

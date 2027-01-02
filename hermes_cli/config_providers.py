@@ -561,6 +561,25 @@ def get_custom_provider_session_affinity_header(
     return ""
 
 
+def get_custom_provider_session_affinity_compaction_epoch(
+    base_url: str,
+    custom_providers: Optional[list[dict[str, Any]]] = None,
+    config: Optional[dict[str, Any]] = None) -> bool:
+    """True when the route-matching entry opts into the compaction epoch body field, else False.
+
+    Opt-in per provider (default off), same shape as ``session_affinity_header``: only an entry that
+    declares ``session_affinity_compaction_epoch: true`` gets the ``gx10_route.compaction_epoch``
+    body field on its requests, so no other relay ever sees an unknown body key.
+    """
+    if custom_providers is None and config is None:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+    for entry in _entries_for_route(base_url, custom_providers, config):
+        if entry.get("session_affinity_compaction_epoch") is True:
+            return True
+    return False
+
+
 def get_custom_provider_context_length(
     model: str,
     base_url: str,
