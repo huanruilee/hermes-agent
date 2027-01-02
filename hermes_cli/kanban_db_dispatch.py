@@ -884,6 +884,223 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     return reconciled
 
 
+# A session that named the card this recently is live work driving a hand claim
+# (``hermes kanban claim`` from an Orchestrator / api_server session). Mirrors
+# ``~/.hermes/scripts/patrol_deterministic.py::latest_session_activity(task_id=...)``
+# and its ``SESSION_ACTIVE_FRESH_S`` window — keep the two in sync.
+ORPHAN_CLAIM_SESSION_FRESH_SECONDS = 600
+
+
+def _orphan_claim_state_db_path() -> Optional[Path]:
+    """The active Hermes home's ``state.db`` (session message evidence), or None."""
+    try:
+        from hermes_cli.home_layout import HomeLayout
+        return HomeLayout.active().state_db
+    except Exception:
+        return None
+
+
+def _session_mentions_task_recently(task_id: str, now: float) -> bool:
+    """True when a session in ``state.db`` talked about ``task_id`` in the last
+    ``ORPHAN_CLAIM_SESSION_FRESH_SECONDS``.
+
+    Read-only, best-effort: a missing/unreadable DB or table is "no evidence of a
+    live session" (the patrol helper's rule too), never an exception in dispatch.
+    """
+    path = _orphan_claim_state_db_path()
+    if not path or not str(path):
+        return False
+    uri = f"file:{path}?mode=ro"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        row = conn.execute(
+            "SELECT 1 FROM messages WHERE timestamp >= ? AND content LIKE ? LIMIT 1",
+            (now - ORPHAN_CLAIM_SESSION_FRESH_SECONDS, f"%{task_id}%"),
+        ).fetchone()
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return row is not None
+
+
+def _lock_pid(lock: str, host_prefix: str) -> Optional[int]:
+    """The pid a host-local ``host:pid`` claim lock was issued by, else None."""
+    if not lock.startswith(host_prefix):
+        return None
+    return _kb._opt_int(lock[len(host_prefix):])
+
+
+def _run_records_live_worker(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> bool:
+    """True when the task's current run recorded a ``spawned``/``worker_bound`` pid that is alive.
+
+    ``tasks.worker_pid`` is NULL on an orphan-claim candidate, but the run can still
+    hold a live process (an owner-side bound interpreter, or one that registered after
+    the claim). Never release/re-spawn beside a live process.
+    """
+    if run_id is None:
+        return False
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
+        "  AND kind IN ('spawned', 'worker_bound') ORDER BY id DESC",
+        (task_id, run_id),
+    ).fetchall()
+    for row in rows:
+        payload = _kb._json_dict(row["payload"])
+        pid = _kb._opt_int(payload.get("pid"))
+        if pid and _worker_alive(pid, payload.get("started_at")):
+            return True
+    return False
+
+
+def _extend_orphan_claim_for_session(conn: sqlite3.Connection, row, now: int) -> None:
+    """Session-driven hand claim: extend the TTL instead of reclaiming (``claim_extended``)."""
+    new_expires = now + _kb._resolve_claim_ttl_seconds()
+    with _kb.write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET claim_expires = ? "
+            "WHERE id = ? AND status = 'running' AND worker_pid IS NULL "
+            "  AND claim_lock IS ?",
+            (new_expires, row["id"], row["claim_lock"]),
+        )
+        if cur.rowcount != 1:
+            return
+        run_id = _kb._extend_run_claim(conn, row["id"], new_expires)
+        _kb._append_event(
+            conn, row["id"], "claim_extended",
+            {
+                "reason": "orphan_claim_session_active",
+                "worker_pid": None,
+                "claim_lock": row["claim_lock"],
+                "claim_expires_was": _kb._to_epoch(row["claim_expires"]),
+                "claim_expires_now": new_expires,
+                "last_heartbeat_at": _kb._to_epoch(row["last_heartbeat_at"]),
+            },
+            run_id=run_id,
+        )
+
+
+def reclaim_orphan_claims(
+    conn: sqlite3.Connection,
+    *,
+    failure_limit: Optional[int] = None,
+    board: Optional[str] = None,
+) -> int:
+    """Reclaim ``running`` cards whose claim is an ORPHAN — every gate must hold.
+
+    A card claimed by a process that never bound a worker (``worker_pid IS NULL``)
+    used to hold its concurrency slot until the 1h claim TTL: ``_reclaim_dead_workers``
+    needs ``worker_pid IS NOT NULL`` and ``release_stale_claims`` needs an expired
+    ``claim_expires``. On 2027-01-02 an orphan claim on t_ee32c772 filled
+    ``max_in_progress`` for 60 minutes and starved ready cards behind it.
+
+    Gates (all required, none optional):
+      1. ``status='running'`` and ``worker_pid IS NULL``;
+      2. ``claim_lock`` is host-local (``_host_prefix()``) and its pid is gone
+         (``/proc`` absent) — another host's pids say nothing here;
+      3. ``last_heartbeat_at`` is NULL or older than
+         ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS``;
+      4. the claim is older than ``_resolve_crash_grace_seconds()`` (a fresh claim
+         whose worker is still binding is left alone).
+    Also skipped: an owner receipt that must hold the card (``owner_reclaim_blocked``),
+    a run that recorded a live spawned/bound pid, and a hand claim whose card a
+    session named within ``ORPHAN_CLAIM_SESSION_FRESH_SECONDS`` — that last one is
+    only EXTENDED (the one-shot ``hermes kanban claim`` CLI pid exits immediately, so
+    a session-driven claim looks identical to an orphan).
+
+    Frees the slot for the same tick's spawn budget (``_run_reclaim_phase`` runs
+    before ``_tick_spawn_budget``); it does NOT change how ``max_in_progress`` is
+    counted. Returns the number reclaimed (booked as a non-success attempt through
+    ``_record_task_failure`` so a claim/orphan loop still trips the breaker).
+    """
+    now = int(time.time())
+    host_prefix = _kb._host_prefix()
+    grace = _kb._resolve_crash_grace_seconds()
+    rows = conn.execute(
+        "SELECT id, claim_lock, claim_expires, started_at, last_heartbeat_at, "
+        "       assignee, current_run_id "
+        "FROM tasks "
+        "WHERE status = 'running' AND worker_pid IS NULL AND claim_lock IS NOT NULL"
+    ).fetchall()
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
+    reclaimed: list[str] = []
+    for row in rows:
+        tid = row["id"]
+        lock = str(row["claim_lock"] or "")
+        # Gate 2: host-local lock whose issuing pid is gone.
+        pid = _lock_pid(lock, host_prefix)
+        if pid is None or _pid_alive(pid):
+            continue
+        # Gate 3: no heartbeat inside the max-stale window.
+        hb = _kb._to_epoch(row["last_heartbeat_at"])
+        if hb is not None and (now - hb) <= _kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS:
+            continue
+        # Gate 4: past the crash grace since the claim (worker may still be binding).
+        claimed_at = _kb._to_epoch(row["started_at"])
+        if claimed_at is None or (now - claimed_at) < grace:
+            continue
+        if owner_reclaim_blocked(conn, tid):
+            continue
+        if _run_records_live_worker(conn, tid, _kb._row_get(row, "current_run_id")):
+            continue
+        # Hand claim driven by a live session: extend, never reclaim.
+        if _session_mentions_task_recently(tid, float(now)):
+            _extend_orphan_claim_for_session(conn, row, now)
+            continue
+
+        retry_status = _kb._retry_status_for_run(conn, tid)
+        error = f"orphan_claim={lock} (no worker bound; lock pid {pid} gone)"
+        with _kb.write_txn(conn):
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, claim_lock = NULL, claim_expires = NULL, "
+                "worker_pid = NULL, worker_started_at = NULL, last_heartbeat_at = NULL "
+                "WHERE id = ? AND status = 'running' AND worker_pid IS NULL "
+                "  AND claim_lock IS ?",
+                (retry_status, tid, row["claim_lock"]),
+            )
+            if cur.rowcount != 1:
+                continue
+            payload = {
+                "reason": "orphan_claim",
+                "stale_lock": lock,
+                "lock_pid": pid,
+                "claim_expires": _kb._to_epoch(row["claim_expires"]),
+                "last_heartbeat_at": hb,
+                "claim_age_seconds": now - claimed_at,
+                "crash_grace_seconds": grace,
+                "now": now,
+                "retry_status": retry_status,
+            }
+            run_id = _kb._record_reclaim(conn, tid, dict(payload), error=error, payload=payload)
+        reclaimed.append(tid)
+        _kb._log.info(
+            "kanban orphan-claim reclaim: task %s requeued to %s (claim_lock=%r, age=%ss)",
+            tid, retry_status, lock, now - claimed_at,
+        )
+        # Own txn, after the reclaim commit (same shape as release_stale_claims):
+        # the attempt never spawned a worker, but a claim->orphan->claim loop must
+        # still charge the breaker.
+        _record_task_failure(
+            conn, tid, error,
+            outcome="reclaimed", failure_limit=failure_limit,
+            release_claim=False, end_run=False,
+            event_payload_extra={"stale_lock": lock, "retry_status": retry_status,
+                                 "reason": "orphan_claim"},
+        )
+        if _kb._kanban_observer_consumed("on_kanban_worker_stale_claim"):
+            _kb._fire_kanban_lifecycle_hook(
+                "on_kanban_worker_stale_claim", tid, board=_kb.get_current_board(),
+                assignee=row["assignee"], run_id=run_id, worker_pid=None,
+                heartbeat_stale=True, retry_status=retry_status,
+            )
+    return len(reclaimed)
+
+
 def _error_fingerprint(error_text: str) -> str:
     """Normalize an error message (strip PIDs, timestamps) so same-root-cause errors group."""
     fp = re.sub(r'\bpid \d+\b', 'pid N', error_text[:80])
@@ -2006,6 +2223,9 @@ def _run_reclaim_phase(
     reap_worker_zombies()
     result.reaped_terminal_workers = reap_terminal_workers(conn)
     result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
+    # Early orphan-claim reclaim (worker_pid NULL + dead lock pid): frees the
+    # concurrency slot this tick instead of waiting out the 1h claim TTL.
+    result.reclaimed += reclaim_orphan_claims(conn, failure_limit=failure_limit, board=board)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
