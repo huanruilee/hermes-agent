@@ -105,6 +105,15 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    terminal_locks_released: list[str] = field(default_factory=list)
+    """Terminal (done/archived) cards whose leftover claim lock was released
+    (:func:`release_terminal_locks`): expired + same host + worker pid gone."""
+    leaked_terminal_runs_closed: list[str] = field(default_factory=list)
+    """Terminal cards whose ``current_run_id`` row was still ``running`` — closed
+    by the same reconciliation pass."""
+    timeout_split: list[str] = field(default_factory=list)
+    """Cards auto-blocked after hitting ``max_runtime_seconds`` twice: the card
+    must be split and its cap re-estimated instead of a third identical run."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -612,6 +621,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     only (same reasoning as ``detect_crashed_workers``). ``signal_fn`` is a test hook.
     """
     timed_out: list[str] = []
+    split: list[str] = []
     now = int(time.time())
     host_prefix = _kb._host_prefix()
 
@@ -694,7 +704,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # own. If the breaker trips this flips the task to ``blocked`` and emits
         # ``gave_up`` on top of the ``timed_out`` already emitted.
         if cur.rowcount == 1:
-            _record_task_failure(
+            tripped = _record_task_failure(
                 conn, tid,
                 error=error,
                 outcome="timed_out",
@@ -702,7 +712,128 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 end_run=False,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
             )
+            # E: two timeouts at the same cap = sizing problem -> park the card
+            # for a split instead of letting a third identical run start. When
+            # the breaker already tripped it parked the card UNTYPED; block_task
+            # classifies that in place.
+            if _maybe_split_after_timeout(conn, tid, limit):
+                split.append(tid)
+    enforce_max_runtime._last_timeout_split = split  # type: ignore[attr-defined]
     return timed_out
+
+
+#: ``max_runtime_seconds`` timeouts before the card is parked for a split.
+#: The breaker (``consecutive_failures`` -> give_up) trips at 3; a card that
+#: times out twice at the SAME cap has a sizing problem, not a transient one,
+#: so the third identical run is refused and the card blocks for a human to
+#: split it and re-estimate the cap (E, 2027-01-02 governance card).
+MAX_RUNTIME_TIMEOUTS_BEFORE_SPLIT = 2
+
+
+def _maybe_split_after_timeout(conn: sqlite3.Connection, task_id: str, limit: int) -> bool:
+    """Block the card for a split once it hit ``max_runtime_seconds`` twice.
+
+    Counts the task's ``timed_out`` runs (the one ``enforce_max_runtime`` just
+    closed included). At ``MAX_RUNTIME_TIMEOUTS_BEFORE_SPLIT`` or more it parks
+    the card ``blocked`` with ``block_kind='needs_input'`` and a
+    ``split_required`` event carrying the cap and the timeout count. Returns
+    True when the card was parked."""
+    n = conn.execute(
+        "SELECT COUNT(*) FROM task_runs WHERE task_id = ? AND outcome = 'timed_out'",
+        (task_id,)).fetchone()[0]
+    if n < MAX_RUNTIME_TIMEOUTS_BEFORE_SPLIT:
+        return False
+    reason = (f"max_runtime_seconds={limit} 已撞 timeout {n} 次：請切卡並重估上限"
+              f"（不允許第三次原樣重跑）")
+    if not _kb.block_task(conn, task_id, kind="needs_input", reason=reason):
+        return False
+    _kb._append_event(conn, task_id, "split_required", {
+        "timeouts": int(n), "limit_seconds": int(limit),
+        "max_before_split": MAX_RUNTIME_TIMEOUTS_BEFORE_SPLIT,
+    })
+    return True
+
+
+def release_terminal_locks(
+    conn: sqlite3.Connection,
+) -> tuple[list[str], list[str]]:
+    """Release leftover claim locks on TERMINAL (done/archived) cards.
+
+    Auto-release requires ALL of (D, 2027-01-02 governance card — narrowed
+    scope on purpose):
+
+    * ``status IN ('done','archived')`` — ``running``/``blocked`` cards are
+      never touched here; a held lock there is flagged read-only (L0 check 8)
+      for a human decision;
+    * ``claim_lock`` is host-local (same host prefix);
+    * ``claim_expires`` is set AND in the past;
+    * ``worker_pid`` is NULL, or the pid is GONE: not alive, or its spawn
+      fingerprint says the number was recycled. Bare "pid does not exist" is
+      never the only test (PID reuse / cross-host).
+
+    Also closes a ``current_run_id`` row that is still ``running`` on such a
+    card (leaked run rows, e.g. run 35 / 827 on 2027-01-02). Emits
+    ``lock_released`` / ``run_closed`` events. Returns
+    ``(released_task_ids, closed_run_task_ids)``."""
+    now = int(time.time())
+    host_prefix = _kb._host_prefix()
+    released: list[str] = []
+    closed_runs: list[str] = []
+    rows = conn.execute(
+        "SELECT id, status, claim_lock, claim_expires, worker_pid, "
+        "       worker_started_at, current_run_id, completed_at "
+        "FROM tasks WHERE status IN ('done','archived') "
+        "  AND claim_lock IS NOT NULL ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        lock = row["claim_lock"] or ""
+        if not lock.startswith(host_prefix):
+            continue
+        expires = _kb._to_epoch(row["claim_expires"])
+        if expires is None or expires >= now:
+            continue
+        pid = _kb._opt_int(row["worker_pid"])
+        started_at = _kb._row_get(row, "worker_started_at")
+        if pid is not None and _worker_alive(pid, started_at):
+            continue
+        with _kb.write_txn(conn):
+            cur = conn.execute(
+                "UPDATE tasks SET claim_lock = NULL, claim_expires = NULL, "
+                "worker_pid = NULL, worker_started_at = NULL "
+                "WHERE id = ? AND status IN ('done','archived') "
+                "  AND claim_lock IS ? AND claim_expires = ?",
+                (row["id"], row["claim_lock"], row["claim_expires"]),
+            )
+            if cur.rowcount != 1:
+                continue
+            _kb._append_event(conn, row["id"], "lock_released", {
+                "claim_lock": lock, "worker_pid": pid,
+                "claim_expires": expires, "reason": "terminal_card_lock",
+                "status": row["status"],
+            })
+            released.append(row["id"])
+            rid = row["current_run_id"]
+            if rid is None:
+                continue
+            rrow = conn.execute(
+                "SELECT status FROM task_runs WHERE id = ? AND task_id = ?",
+                (rid, row["id"])).fetchone()
+            if rrow is None or rrow["status"] != "running":
+                continue
+            ended = _kb._to_epoch(row["completed_at"]) or now
+            conn.execute(
+                "UPDATE task_runs SET status = 'completed', outcome = 'completed', "
+                "ended_at = ?, error = ? "
+                "WHERE id = ? AND task_id = ? AND status = 'running'",
+                (ended,
+                 "closed by terminal-lock reconciliation (leaked running run on a terminal card)",
+                 rid, row["id"]),
+            )
+            _kb._append_event(conn, row["id"], "run_closed",
+                              {"run_id": int(rid), "reason": "terminal_card_leaked_run"},
+                              run_id=int(rid))
+            closed_runs.append(row["id"])
+    return released, closed_runs
 
 
 # A running task with no heartbeat for this long is inactive regardless of
@@ -2235,6 +2366,13 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
+    result.timeout_split.extend(getattr(enforce_max_runtime, "_last_timeout_split", []))
+    # D: terminal (done/archived) cards with an expired same-host lock whose
+    # worker is gone — released automatically; running/blocked locks stay for
+    # a human (L0 check 8 flags them).
+    released_locks, closed_runs = release_terminal_locks(conn)
+    result.terminal_locks_released.extend(released_locks)
+    result.leaked_terminal_runs_closed.extend(closed_runs)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 

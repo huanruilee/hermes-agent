@@ -1074,6 +1074,34 @@ def _resolve_project_link(
     return project_obj.id, project_obj, project_repo, workspace_kind
 
 
+def _worktree_preflight(workspace_path: Optional[str], project_repo: Optional[str]) -> None:
+    """E (2027-01-02): a worktree card must be rooted in a real git work tree.
+
+    ``git rev-parse --git-dir`` must succeed at the workspace root BEFORE the
+    card exists; otherwise the dispatcher later fails to materialise the
+    worktree and the card burns a run (t_23d8c64b, t_e64bc9aa). A path that does
+    not exist yet is fine — the dispatcher creates it under the repo."""
+    root = workspace_path or project_repo
+    if not root:
+        return
+    p = Path(str(root)).expanduser()
+    if not p.exists():
+        return
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(p), "rev-parse", "--git-dir"],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"worktree preflight failed for {p}: {exc}") from exc
+    if res.returncode != 0:
+        detail = (res.stderr or "").strip().splitlines()
+        raise ValueError(
+            f"worktree preflight failed for {p}: `git rev-parse --git-dir` "
+            f"exited {res.returncode} ({detail[-1] if detail else 'not a git work tree'})"
+        )
+
+
 def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str]]:
     """Strip/dedupe a skills list. Commas are refused (a comma-joined string must
     not land in one argv slot); toolset names are rejected all at once because
@@ -1179,6 +1207,8 @@ def create_task(
         conn, project_id, project_source_task_id, workspace_kind, workspace_path,
         owner=project_owner if project_id and project_id == board_project_id else None)
     parents = tuple(p for p in parents if p)
+    if workspace_kind == "worktree":
+        _worktree_preflight(workspace_path, project_repo)
     skills_list = _normalize_task_skills(skills)
 
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create

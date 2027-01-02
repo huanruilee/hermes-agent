@@ -640,8 +640,11 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
 
 
 def _cmd_reclaim(args: argparse.Namespace) -> int:
+    reason = (getattr(args, "reason", None) or "").strip()
+    if not reason:
+        return _err("kanban: reclaim requires --reason <why>", 2)
     with kbc.connect_closing() as conn:
-        ok = kb.reclaim_task(conn, args.task_id, reason=getattr(args, "reason", None))
+        ok = kb.reclaim_task(conn, args.task_id, reason=reason)
     return _ok_or_err(ok, f"cannot reclaim {args.task_id} (not running or unknown id)",
                       f"Reclaimed {args.task_id}")
 

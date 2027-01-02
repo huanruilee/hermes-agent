@@ -255,7 +255,10 @@ _SPECS = [
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
-    _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
+    # C (2027-01-02): manual reclaim requires --reason. Enforced in the handler
+    # (not argparse-required) so the slash admin-only gate still sees the form.
+    _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON],
+         help="Release an active worker claim on a running task (--reason is required)"),
     _cmd("reassign", [
         _TASK_ID,
         _arg("profile", help="New profile name (or 'none' to unassign)"),
