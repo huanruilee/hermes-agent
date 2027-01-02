@@ -86,6 +86,19 @@ def test_session_affinity_header_still_rides_alongside_the_epoch():
     assert _route(kwargs)["compaction_epoch"] == 1
 
 
+def test_config_flag_survives_provider_entry_normalization():
+    """The known-keys filter must keep the opt-in; an unknown key would be dropped silently."""
+    from hermes_cli.config_providers import (
+        _normalize_custom_provider_entry, get_custom_provider_session_affinity_compaction_epoch,
+    )
+
+    normalized = _normalize_custom_provider_entry(
+        {"name": "gx10-router", "base_url": _BASE, "session_affinity_compaction_epoch": True},
+        provider_key="gx10-router")
+    assert normalized["session_affinity_compaction_epoch"] is True
+    assert get_custom_provider_session_affinity_compaction_epoch(_BASE, custom_providers=[normalized]) is True
+
+
 def test_epoch_follows_committed_compactions_across_a_restart():
     """The epoch is the real durable committed-compaction count, not a per-process counter."""
     with tempfile.TemporaryDirectory() as tmp:
