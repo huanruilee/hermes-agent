@@ -156,7 +156,13 @@ def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
     cfg = {k: str(review.get(k) or "").strip() for k in ("provider", "model", "base_url", "api_key", "api_mode")}
     if cfg["provider"].lower() == "auto":
         cfg["provider"] = ""
-    if not (cfg["provider"] or cfg["model"] or cfg["base_url"]):
+    # ``auxiliary.review.extra_body`` is this route's own request option (e.g. the router's
+    # ``gx10_route.task_class=final_review``); carry it as the child's request_overrides instead of
+    # relying on the provider entry's extra_body, which belongs to every session on that endpoint.
+    review_extra_body = review.get("extra_body")
+    if isinstance(review_extra_body, dict) and review_extra_body:
+        cfg["request_overrides"] = {"extra_body": dict(review_extra_body)}
+    if not (cfg["provider"] or cfg["model"] or cfg["base_url"] or cfg.get("request_overrides")):
         return None
     return cfg
 

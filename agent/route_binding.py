@@ -92,6 +92,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     from agent.route_verdicts import reset_route_verdicts, save_primary_route_verdicts
     save_primary_route_verdicts(agent)  # before the swap: stamped with the endpoint that earned them
     old_model, old_provider, old_base_url = agent.model, agent.provider, agent.base_url
+    old_requested_provider = getattr(agent, "requested_provider", "") or ""
     old_client = getattr(agent, "client", None)
     pre_swap = None if getattr(agent, "_fallback_activated", False) else _capture_pre_swap_route(agent)
     # Remember an explicitly configured key so the pre-request Anthropic refresh does not replace it.
@@ -137,7 +138,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     agent._ensure_lmstudio_runtime_loaded()  # LM Studio: preload before probing context length
     _update_fallback_context_compressor(agent)
     _reresolve_fallback_reasoning_config(agent)
-    _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
+    _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url, old_requested_provider)
     if commit_pool_choice and choice is not None:
         choice.commit()
     return old_model, old_provider
